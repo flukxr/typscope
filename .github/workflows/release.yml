@@ -2,7 +2,8 @@ name: Release
 
 # Runs on a tag v<version>. npm and crates.io trust this file of this
 # repository, so no token is kept; only the first version of a crate needs one,
-# in the secret CARGO_REGISTRY_TOKEN. A run may be repeated: what is published
+# in the secret CARGO_REGISTRY_TOKEN, with the scopes publish-new and
+# trusted-publishing. A run may be repeated: what is published
 # already is left alone.
 on:
   push:
@@ -75,7 +76,8 @@ jobs:
 
   crate:
     name: Publish to crates.io
-    needs: check
+    # A version there is for good, so every platform builds first
+    needs: [check, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -104,15 +106,22 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
       - name: Let crates.io trust this workflow from the next version on
-        if: steps.published.outputs.status != '200' && steps.published.outputs.first != ''
+        if: steps.published.outputs.first != ''
         env:
           FIRST_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          curl --fail-with-body --silent --show-error \
-            --user-agent "typscope release (github.com/flukxr/typscope)" \
-            --header "Authorization: $FIRST_TOKEN" \
-            --json '{"github_config":{"crate":"typscope","repository_owner":"flukxr","repository_name":"typscope","workflow_filename":"release.yml","environment":null}}' \
-            https://crates.io/api/v1/trusted_publishing/github_configs
+          crates() {
+            curl --fail-with-body --silent --show-error \
+              --user-agent "typscope release (github.com/flukxr/typscope)" \
+              --header "Authorization: $FIRST_TOKEN" "$@"
+          }
+          configs=https://crates.io/api/v1/trusted_publishing/github_configs
+          trusted=$(crates "$configs?crate=typscope")
+          if echo "$trusted" | grep -q '"workflow_filename":"release.yml"'; then
+            echo "crates.io trusts it already"
+          else
+            crates --json '{"github_config":{"crate":"typscope","repository_owner":"flukxr","repository_name":"typscope","workflow_filename":"release.yml","environment":null}}' "$configs"
+          fi
 
   github:
     name: Create the GitHub release
