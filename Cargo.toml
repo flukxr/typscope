@@ -1,0 +1,27 @@
+[package]
+name = "typscope"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Prints where Typst put everything on the page, as JSON"
+license = "MIT"
+repository = "https://github.com/flukxr/typscope"
+keywords = ["typst", "layout", "json", "typesetting"]
+categories = ["command-line-utilities", "text-processing"]
+include = ["/src", "/tests", "/CHANGELOG.md", "/FORMAT.md", "/LICENSE", "/README.md"]
+
+[features]
+# Builds OpenSSL from source on Linux instead of linking the system's
+vendor-openssl = ["typst-kit/vendor-openssl"]
+
+[dependencies]
+typst = "=0.15.1"
+typst-kit = { version = "=0.15.1", features = ["scan-fonts", "embedded-fonts", "system-files", "system-packages", "universe-packages", "system-downloader", "datetime"] }
+typst-layout = "=0.15.1"
+codex = "=0.3.0"
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

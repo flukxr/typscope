@@ -1,0 +1,143 @@
+name: Release
+
+# Runs on a tag v<version>. npm and crates.io trust this file of this
+# repository, so no token is kept; only the first version of a crate needs one,
+# in the secret CARGO_REGISTRY_TOKEN. A run may be repeated: what is published
+# already is left alone.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  check:
+    name: Check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          [ "$TAG" = "v$version" ] || { echo "$TAG is not v$version of Cargo.toml"; exit 1; }
+          grep -q "^## \[$version\]" CHANGELOG.md || { echo "CHANGELOG.md lacks $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    uses: ./.github/workflows/build.yml
+
+  npm:
+    name: Publish to npm
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: npm-*
+          path: npm/dist
+          merge-multiple: true
+      - run: node npm/build.mjs launcher
+      - name: Publish the platforms, then the package that needs them
+        run: |
+          publish() {
+            if [ -n "$(npm view "$1@$VERSION" version 2>/dev/null)" ]; then
+              echo "$1@$VERSION is published already"
+            else
+              npm publish "$2" --access public --provenance
+            fi
+          }
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
+            publish "@flukxr/typscope-$target" "./npm/dist/flukxr-typscope-$target-$VERSION.tgz"
+          done
+          publish @flukxr/typscope "./npm/dist/flukxr-typscope-$VERSION.tgz"
+
+  crate:
+    name: Publish to crates.io
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      FIRST_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --release --locked --features vendor-openssl
+      - name: Look for the version on crates.io
+        id: published
+        run: |
+          status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            --user-agent "typscope release (github.com/flukxr/typscope)" \
+            "https://crates.io/api/v1/crates/typscope/$VERSION")
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+        if: steps.published.outputs.status != '200' && env.FIRST_TOKEN == ''
+      - if: steps.published.outputs.status != '200'
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ env.FIRST_TOKEN || steps.auth.outputs.token }}
+
+  github:
+    name: Create the GitHub release
+    needs: [check, npm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          awk -v start="## [$VERSION]" '
+            index($0, start) == 1 { on = 1; next }
+            on && (/^## / || /^\[.*\]: /) { exit }
+            on
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+
+  verify:
+    name: Use what was published
+    needs: [check, npm]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: |
+          cd "$(mktemp -d)"
+          # npm may take some minutes to offer a new version
+          for attempt in $(seq 40); do
+            npm install --prefer-online --no-audit --no-fund "@flukxr/typscope@$VERSION" && break
+            sleep 15
+          done
+          printf '= Title\n' | npx --no-install typscope - | grep -q '"text":"Title"'
