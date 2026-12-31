@@ -21,6 +21,10 @@ interface PagedOutput {
   fonts?: FontFile[];
 }
 
+/**
+ * A variable font is listed once, with the weight and style it has by itself;
+ * the text items tell which it is set in.
+ */
 interface FontFile {
   family: string;
   /** 100–900. */
@@ -49,14 +53,15 @@ type Item = Text | Shape | Image | Link | Start | End;
 ```
 
 `--fonts-dir <dir>`, or the environment variable `TYPSCOPE_FONTS_DIR`,
-names an existing directory to write those fonts to. A variable font is set
-at its default instance, which is what Typst prints.
+names an existing directory to write those fonts to.
 
 `typscope --version` prints only `{ format, typst, adapter }`.
 
 Lengths are in points, rounded to 0.01. Positions are absolute on the page,
-from its top left corner, with every enclosing transform applied. Colours
-are `#rrggbb` or `#rrggbbaa`; a gradient or tiling is written as
+from its top left corner, with every enclosing transform applied: a shape,
+image or link that is rotated, scaled or skewed is reported by the upright box
+around it. Only the `w` and `size` of text and the `width` of a stroke are
+those before any transform. Colours are `#rrggbb` or `#rrggbbaa`; a gradient or tiling is written as
 `"gradient"` or `"tiling"`.
 
 ## Items
@@ -67,13 +72,14 @@ interface Text {
   t: "text";
   x: number;
   y: number;
-  /** Advance width of the run. */
+  /** Advance width of the run, before any transform. */
   w: number;
+  /** Before any transform. */
   size: number;
   text: string;
   /** Font family, as Typst names it. */
   font: string;
-  /** 100–900. */
+  /** 100–900; of a variable font any number between. */
   weight: number;
   style: "normal" | "italic" | "oblique";
   fill: string;
@@ -136,7 +142,7 @@ interface End {
 ```
 
 Field values: `none` is `null`, `auto` is `"auto"`, booleans, integers,
-floats and strings are themselves, a label is `"<name>"`, content is
+finite floats and strings are themselves, a label is `"<name>"`, content is
 `{ elem, text }` with its element and plain text, arrays and dictionaries
 recurse, and any other value is its Typst representation, such as `"0.65em"`.
 

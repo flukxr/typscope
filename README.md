@@ -15,8 +15,9 @@ typscope document.typ > document.json
 For `Some *bold* text.` the runs of text are:
 
 ```json
-{ "t": "text", "x": 10, "y": 35.42, "w": 27.24, "text": "Some ", "font": "Libertinus Serif", "size": 11, "weight": 400, "style": "normal", "fill": "#000000", "lang": "en" }
-{ "t": "text", "x": 37.24, "y": 35.42, "w": 21.88, "text": "bold", "font": "Libertinus Serif", "size": 11, "weight": 700, "style": "normal", "fill": "#000000", "lang": "en" }
+{ "t": "text", "x": 70.87, "y": 78.1, "w": 27.24, "text": "Some ", "font": "Libertinus Serif", "size": 11, "weight": 400, "style": "normal", "fill": "#000000", "lang": "en" }
+{ "t": "text", "x": 98.1, "y": 78.1, "w": 21.88, "text": "bold", "font": "Libertinus Serif", "size": 11, "weight": 700, "style": "normal", "fill": "#000000", "lang": "en" }
+{ "t": "text", "x": 119.98, "y": 78.1, "w": 22.35, "text": " text.", "font": "Libertinus Serif", "size": 11, "weight": 400, "style": "normal", "fill": "#000000", "lang": "en" }
 ```
 
 [FORMAT.md](https://github.com/flukxr/typscope/blob/main/FORMAT.md) describes
@@ -38,7 +39,8 @@ embeds one Typst release: this one 0.15.1. `typscope --version` tells which.
 ## Use
 
 The options are those of `typst compile`: `--root`, `--input`, `--font-path`
-and others, listed by `typscope --help`. An input of `-` reads the document
+and others, listed by `typscope --help`, with the same environment variables,
+such as `TYPST_ROOT` and `TYPST_FONT_PATHS`. An input of `-` reads the document
 from stdin. `--fonts-dir <dir>` also writes out the fonts the text is set in.
 
 The exit code is 0, or 1 when the document does not compile (the JSON then has
@@ -46,8 +48,12 @@ The exit code is 0, or 1 when the document does not compile (the JSON then has
 
 From Node.js use it through
 [`@flukxr/typst-api`](https://www.npmjs.com/package/@flukxr/typst-api), 1.1.0 or
-later, whose `layout()` finds the installed package and has types for the
-output:
+later, whose `layout()` finds typscope installed next to it and has types for
+the output:
+
+```sh
+npm install @flukxr/typst-api @flukxr/typst-cli @flukxr/typscope
+```
 
 ```js
 import { createTypst } from "@flukxr/typst-api";

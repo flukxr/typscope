@@ -2,7 +2,7 @@
 //!
 //! The output format is described in FORMAT.md, the options in `USAGE`.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -14,11 +14,13 @@ use typst::foundations::{
     StyledElem, Styles, Value,
 };
 use typst::introspection::Tag;
-use typst::layout::{Abs, Frame, FrameItem, Transform};
+use typst::layout::{Abs, Frame, FrameItem, Point, Transform};
 use typst::math::{EquationElem, MathSize};
 use typst::model::Destination;
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
-use typst::text::{Font, FontBook, TextElem};
+use typst::text::{
+    Font, FontBook, FontStyle, FontVariant, FontVariations, FontWeight, StandardAxes, TextElem,
+};
 use typst::utils::LazyHash;
 use typst::visualize::{Geometry, Paint};
 use typst::{Feature, Features, Library, LibraryExt, World};
@@ -39,7 +41,7 @@ Prints the pages Typst lays a document out on, as JSON.
 
 Usage: typscope <input.typ | -> [options]
 
-Options, as those of `typst compile`:
+Options, with the environment variables they have in `typst compile`:
       --root <dir>                Project root (default: the input's directory)
       --input <key=value>         Value for sys.inputs; may be repeated
       --font-path <dir>           More fonts; may be repeated
@@ -47,6 +49,7 @@ Options, as those of `typst compile`:
       --ignore-embedded-fonts     Leave the fonts of Typst out
       --package-path <dir>        Local packages
       --package-cache-path <dir>  Cache of downloaded packages
+      --cert <file>               Certificate to download packages with
       --creation-timestamp <s>    Date the document sees, in seconds of Unix time
       --features <list>           Features of Typst in development, with commas
       --jobs <n>                  Accepted, not used
@@ -109,6 +112,7 @@ struct Args {
     ignore_embedded_fonts: bool,
     package_path: Option<PathBuf>,
     package_cache_path: Option<PathBuf>,
+    cert: Option<PathBuf>,
     creation_timestamp: Option<i64>,
     fonts_dir: Option<PathBuf>,
     features: Vec<Feature>,
@@ -119,9 +123,12 @@ struct Args {
 
 fn args() -> Result<Args, String> {
     let mut out = Args::default();
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args_os().skip(1).map(|arg| {
+        arg.into_string()
+            .map_err(|arg| format!("argument {} is not Unicode", arg.display()))
+    });
     let mut positional_only = false;
-    while let Some(arg) = it.next() {
+    while let Some(arg) = it.next().transpose()? {
         if positional_only || !arg.starts_with('-') || arg == "-" {
             if out.input.replace(arg.clone()).is_some() {
                 return Err(format!("unexpected argument {arg}"));
@@ -139,7 +146,7 @@ fn args() -> Result<Args, String> {
         let mut value = || -> Result<String, String> {
             match &inline {
                 Some(value) => Ok(value.clone()),
-                None => it.next().ok_or(format!("{flag} needs a value")),
+                None => it.next().unwrap_or(Err(format!("{flag} needs a value"))),
             }
         };
         match flag.as_str() {
@@ -151,27 +158,13 @@ fn args() -> Result<Args, String> {
             "--ignore-embedded-fonts" => out.ignore_embedded_fonts = true,
             "--package-path" => out.package_path = Some(value()?.into()),
             "--package-cache-path" => out.package_cache_path = Some(value()?.into()),
-            "--creation-timestamp" => {
-                let raw = value()?;
-                out.creation_timestamp = Some(
-                    raw.parse()
-                        .map_err(|_| format!("invalid timestamp {raw}"))?,
-                );
-            }
+            "--cert" => out.cert = Some(value()?.into()),
+            "--creation-timestamp" => out.creation_timestamp = Some(timestamp(&value()?)?),
             "--fonts-dir" => out.fonts_dir = Some(value()?.into()),
             "--jobs" => {
                 value()?;
             }
-            "--features" => {
-                for name in value()?.split(',').filter(|name| !name.is_empty()) {
-                    out.features.push(match name {
-                        "html" => Feature::Html,
-                        "bundle" => Feature::Bundle,
-                        "a11y-extras" => Feature::A11yExtras,
-                        other => return Err(format!("unknown feature {other}")),
-                    });
-                }
-            }
+            "--features" => out.features.extend(features(&value()?)?),
             "--input" => {
                 let pair = value()?;
                 let (key, entry) = pair.split_once('=').ok_or("--input expects key=value")?;
@@ -184,6 +177,71 @@ fn args() -> Result<Args, String> {
     Ok(out)
 }
 
+fn timestamp(raw: &str) -> Result<i64, String> {
+    raw.parse().map_err(|_| format!("invalid timestamp {raw}"))
+}
+
+fn features(list: &str) -> Result<Vec<Feature>, String> {
+    list.split(',')
+        .filter(|name| !name.is_empty())
+        .map(|name| match name {
+            "html" => Ok(Feature::Html),
+            "bundle" => Ok(Feature::Bundle),
+            "a11y-extras" => Ok(Feature::A11yExtras),
+            other => Err(format!("unknown feature {other}")),
+        })
+        .collect()
+}
+
+/// Fills in what the options leave out from the environment variables that
+/// `typst compile` reads, so that both see the same document.
+fn environment(args: &mut Args) -> Result<(), String> {
+    let var = |name: &str| match std::env::var_os(name) {
+        Some(value) if value.is_empty() => Err(format!("{name} is empty")),
+        value => Ok(value),
+    };
+    let text = |name: &str| {
+        var(name)?
+            .map(|value| value.into_string())
+            .transpose()
+            .map_err(|_| format!("{name} is not Unicode"))
+    };
+    let flag = |name: &str| match text(name)?.as_deref() {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(other) => Err(format!("{name} is {other}, not true or false")),
+    };
+    for (path, name) in [
+        (&mut args.root, "TYPST_ROOT"),
+        (&mut args.package_path, "TYPST_PACKAGE_PATH"),
+        (&mut args.package_cache_path, "TYPST_PACKAGE_CACHE_PATH"),
+        (&mut args.cert, "TYPST_CERT"),
+        (&mut args.fonts_dir, "TYPSCOPE_FONTS_DIR"),
+    ] {
+        if path.is_none() {
+            *path = var(name)?.map(PathBuf::from);
+        }
+    }
+    if args.font_paths.is_empty()
+        && let Some(paths) = var("TYPST_FONT_PATHS")?
+    {
+        args.font_paths = std::env::split_paths(&paths).collect();
+    }
+    args.ignore_system_fonts = args.ignore_system_fonts || flag("TYPST_IGNORE_SYSTEM_FONTS")?;
+    args.ignore_embedded_fonts = args.ignore_embedded_fonts || flag("TYPST_IGNORE_EMBEDDED_FONTS")?;
+    if args.creation_timestamp.is_none() {
+        args.creation_timestamp = text("SOURCE_DATE_EPOCH")?
+            .map(|raw| timestamp(&raw))
+            .transpose()?;
+    }
+    if args.features.is_empty()
+        && let Some(list) = text("TYPST_FEATURES")?
+    {
+        args.features = features(&list)?;
+    }
+    Ok(())
+}
+
 fn world(args: Args) -> Result<PagedWorld, String> {
     let input = args.input.ok_or("no input file")?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -192,6 +250,10 @@ fn world(args: Args) -> Result<PagedWorld, String> {
         std::io::stdin()
             .read_to_string(&mut text)
             .map_err(|e| e.to_string())?;
+        // Typst leaves it out of a file too
+        if text.starts_with('\u{feff}') {
+            text.remove(0);
+        }
         let root = match args.root {
             Some(root) => std::path::absolute(root).map_err(|e| e.to_string())?,
             None => cwd,
@@ -230,20 +292,19 @@ fn world(args: Args) -> Result<PagedWorld, String> {
         fonts.extend(fonts::embedded());
     }
 
-    let env_dir = |name: &str| std::env::var_os(name).map(FsPackages::new);
+    let agent = concat!("typscope/", env!("CARGO_PKG_VERSION"));
+    let downloader = match args.cert {
+        Some(path) => SystemDownloader::with_cert_path(agent, path),
+        None => SystemDownloader::new(agent),
+    };
     let packages = SystemPackages::from_parts(
         args.package_path
             .map(FsPackages::new)
-            .or_else(|| env_dir("TYPST_PACKAGE_PATH"))
             .or_else(FsPackages::system_data),
         args.package_cache_path
             .map(FsPackages::new)
-            .or_else(|| env_dir("TYPST_PACKAGE_CACHE_PATH"))
             .or_else(FsPackages::system_cache),
-        UniversePackages::new(SystemDownloader::new(concat!(
-            "typscope/",
-            env!("CARGO_PKG_VERSION")
-        ))),
+        UniversePackages::new(downloader),
     );
     let files = SystemFiles::new(FsRoot::new(root), packages);
     let time = match args.creation_timestamp {
@@ -285,7 +346,7 @@ fn value(v: &Value) -> Json {
         Value::Auto => json!("auto"),
         Value::Bool(b) => json!(b),
         Value::Int(i) => json!(i),
-        Value::Float(f) => json!(f),
+        Value::Float(f) if f.is_finite() => json!(f),
         Value::Str(s) => json!(s.as_str()),
         Value::Label(l) => json!(format!("<{}>", l.resolve())),
         Value::Content(c) => content(c),
@@ -393,6 +454,40 @@ fn variant(variant: MathVariant) -> &'static str {
     }
 }
 
+/// The corners of the box around a box from `min` to `max` once transformed,
+/// which may have turned or mirrored it.
+fn bounds(min: Point, max: Point, ts: Transform) -> (Point, Point) {
+    let start = min.transform(ts);
+    [Point::new(max.x, min.y), max, Point::new(min.x, max.y)]
+        .into_iter()
+        .map(|corner| corner.transform(ts))
+        .fold((start, start), |(low, high), corner| {
+            (low.min(corner), high.max(corner))
+        })
+}
+
+/// The weight and style a font is set in: those its `variations` ask of a
+/// variable font, and otherwise its own.
+fn look(own: FontVariant, variations: &FontVariations) -> (u16, &'static str) {
+    let axis = |tag| {
+        let set = variations.0.iter().rfind(|(name, _)| *name == tag);
+        set.map(|(_, value)| *value)
+    };
+    let weight = axis(StandardAxes::WGHT).map_or(own.weight, FontWeight::from_wght);
+    let style = match (axis(StandardAxes::ITAL), axis(StandardAxes::SLNT)) {
+        (None, None) => own.style,
+        (Some(italic), _) if italic.0 > 0.0 => FontStyle::Italic,
+        (_, Some(slant)) if slant.0 != 0.0 => FontStyle::Oblique,
+        _ => FontStyle::Normal,
+    };
+    let style = match style {
+        FontStyle::Normal => "normal",
+        FontStyle::Italic => "italic",
+        FontStyle::Oblique => "oblique",
+    };
+    (weight.to_number(), style)
+}
+
 /// The fonts the text is set in, each once, in the order they are first used.
 type UsedFonts = Vec<Font>;
 
@@ -418,6 +513,7 @@ impl Out<'_> {
                         self.fonts.push(font.clone());
                     }
                     let info = font.info();
+                    let (weight, style) = look(info.variant, text.font.variations());
                     self.items.push(json!({
                         "t": "text",
                         "x": pt(at.x), "y": pt(at.y),
@@ -425,8 +521,8 @@ impl Out<'_> {
                         "size": pt(text.size),
                         "text": text.text.as_str(),
                         "font": info.family.as_str(),
-                        "weight": info.variant.weight.to_number(),
-                        "style": format!("{:?}", info.variant.style).to_lowercase(),
+                        "weight": weight,
+                        "style": style,
                         "fill": paint(&text.fill),
                         "lang": text.lang.as_str(),
                     }));
@@ -438,8 +534,7 @@ impl Out<'_> {
                         Geometry::Rect(_) => "rect",
                         Geometry::Curve(_) => "curve",
                     };
-                    let start = (*pos + rect.min).transform(ts);
-                    let end = (*pos + rect.max).transform(ts);
+                    let (start, end) = bounds(*pos + rect.min, *pos + rect.max, ts);
                     self.items.push(json!({
                         "t": "shape", "kind": kind,
                         "x": pt(start.x), "y": pt(start.y), "x2": pt(end.x), "y2": pt(end.y),
@@ -450,8 +545,10 @@ impl Out<'_> {
                     }));
                 }
                 FrameItem::Image(_, size, _) => {
+                    let (start, end) = bounds(*pos, *pos + size.to_point(), ts);
                     self.items.push(json!({
-                        "t": "image", "x": pt(at.x), "y": pt(at.y), "w": pt(size.x), "h": pt(size.y),
+                        "t": "image", "x": pt(start.x), "y": pt(start.y),
+                        "w": pt(end.x - start.x), "h": pt(end.y - start.y),
                     }));
                 }
                 FrameItem::Link(dest, size) => {
@@ -462,9 +559,10 @@ impl Out<'_> {
                         }
                         Destination::Location(loc) => json!({ "id": format!("{:x}", loc.hash()) }),
                     };
+                    let (start, end) = bounds(*pos, *pos + size.to_point(), ts);
                     self.items.push(json!({
-                        "t": "link", "x": pt(at.x), "y": pt(at.y),
-                        "w": pt(size.x), "h": pt(size.y), "to": target,
+                        "t": "link", "x": pt(start.x), "y": pt(start.y),
+                        "w": pt(end.x - start.x), "h": pt(end.y - start.y), "to": target,
                     }));
                 }
                 FrameItem::Tag(Tag::Start(elem, _)) => {
@@ -515,10 +613,11 @@ fn write_fonts(dir: &Path, fonts: &[Font]) -> std::io::Result<Json> {
         let file = format!("{number}.font");
         std::fs::write(dir.join(&file), font.data())?;
         let info = font.info();
+        let (weight, style) = look(info.variant, &FontVariations::default());
         list.push(json!({
             "family": info.family.as_str(),
-            "weight": info.variant.weight.to_number(),
-            "style": format!("{:?}", info.variant.style).to_lowercase(),
+            "weight": weight,
+            "style": style,
             "file": file,
             "index": font.index(),
         }));
@@ -534,33 +633,36 @@ fn header() -> Map<String, Json> {
     out
 }
 
-fn main() {
-    let args = match args() {
-        Ok(args) => args,
-        Err(message) => {
-            eprintln!("error: {message}");
-            std::process::exit(2);
+/// Ends the program: it cannot do what it was asked to.
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(2);
+}
+
+fn print(text: impl std::fmt::Display) {
+    let mut stdout = std::io::stdout().lock();
+    match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+        // A reader that has seen enough, such as `head`, is no error
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+            fail(format!("cannot write the output: {error}"))
         }
-    };
+        _ => {}
+    }
+}
+
+fn main() {
+    let mut args = args().unwrap_or_else(|message| fail(message));
     if args.help {
-        println!("{USAGE}");
+        print(USAGE);
         return;
     }
     if args.version {
-        println!("{}", Json::Object(header()));
+        print(Json::Object(header()));
         return;
     }
-    let fonts_dir = args
-        .fonts_dir
-        .clone()
-        .or_else(|| std::env::var_os("TYPSCOPE_FONTS_DIR").map(PathBuf::from));
-    let world = match world(args) {
-        Ok(world) => world,
-        Err(message) => {
-            eprintln!("error: {message}");
-            std::process::exit(2);
-        }
-    };
+    environment(&mut args).unwrap_or_else(|message| fail(message));
+    let fonts_dir = args.fonts_dir.take();
+    let world = world(args).unwrap_or_else(|message| fail(message));
     let warned = typst::compile::<PagedDocument>(&world);
     let mut out = header();
     out.insert("warnings".into(), diagnostics(&warned.warnings));
@@ -568,7 +670,7 @@ fn main() {
         Ok(document) => document,
         Err(errors) => {
             out.insert("errors".into(), diagnostics(&errors));
-            println!("{}", Json::Object(out));
+            print(Json::Object(out));
             std::process::exit(1);
         }
     };
@@ -591,13 +693,30 @@ fn main() {
         .collect();
     out.insert("pages".into(), Json::Array(pages));
     if let Some(dir) = fonts_dir {
-        match write_fonts(&dir, &fonts) {
-            Ok(list) => out.insert("fonts".into(), list),
-            Err(error) => {
-                eprintln!("error: cannot write fonts to {}: {error}", dir.display());
-                std::process::exit(2);
-            }
-        };
+        let list = write_fonts(&dir, &fonts).unwrap_or_else(|error| {
+            fail(format!("cannot write fonts to {}: {error}", dir.display()))
+        });
+        out.insert("fonts".into(), list);
     }
-    println!("{}", Json::Object(out));
+    print(Json::Object(out));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use typst::text::{AxisValue, FontStretch, Tag};
+
+    #[test]
+    fn a_variable_font_has_the_look_it_is_set_in() {
+        let own = FontVariant::new(FontStyle::Normal, FontWeight::REGULAR, FontStretch::NORMAL);
+        let of = |axes: &[(Tag, f32)]| {
+            let axes = axes.iter().map(|&(tag, value)| (tag, AxisValue(value)));
+            look(own, &FontVariations(axes.collect()))
+        };
+        assert_eq!(of(&[]), (400, "normal"));
+        assert_eq!(of(&[(StandardAxes::WGHT, 700.0)]), (700, "normal"));
+        assert_eq!(of(&[(StandardAxes::ITAL, 1.0)]), (400, "italic"));
+        assert_eq!(of(&[(StandardAxes::SLNT, -12.0)]), (400, "oblique"));
+        assert_eq!(of(&[(StandardAxes::WDTH, 75.0)]), (400, "normal"));
+    }
 }

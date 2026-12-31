@@ -7,12 +7,26 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
+/// Variables that would change what the program does.
+const VARIABLES: [&str; 10] = [
+    "SOURCE_DATE_EPOCH",
+    "TYPSCOPE_FONTS_DIR",
+    "TYPST_CERT",
+    "TYPST_FEATURES",
+    "TYPST_FONT_PATHS",
+    "TYPST_IGNORE_EMBEDDED_FONTS",
+    "TYPST_IGNORE_SYSTEM_FONTS",
+    "TYPST_PACKAGE_CACHE_PATH",
+    "TYPST_PACKAGE_PATH",
+    "TYPST_ROOT",
+];
+
 fn typscope(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_typscope"));
-    command
-        .arg("--ignore-system-fonts")
-        .args(args)
-        .env_remove("TYPSCOPE_FONTS_DIR");
+    command.arg("--ignore-system-fonts").args(args);
+    for name in VARIABLES {
+        command.env_remove(name);
+    }
     command
 }
 
@@ -163,6 +177,52 @@ fn links_and_shapes_are_reported() {
 }
 
 #[test]
+fn a_turned_or_mirrored_item_is_reported_by_the_box_around_it() {
+    let shape = |source: &str| {
+        let shape = of_kind(&items(source, &[]), "shape").remove(0);
+        ["x", "y", "x2", "y2"].map(|key| shape[key].as_f64().unwrap())
+    };
+    let [x, y, x2, y2] = shape("#rotate(45deg, square(size: 40pt))");
+    assert!((x2 - x - 56.57).abs() < 0.02);
+    assert!((y2 - y - 56.57).abs() < 0.02);
+    assert_eq!(
+        shape("#scale(x: -100%, rect(width: 30pt, height: 20pt))"),
+        shape("#rect(width: 30pt, height: 20pt)")
+    );
+
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#;
+    let picture = format!("image(bytes({svg:?}), width: 30pt, height: 20pt)");
+    let place = |source: &str| {
+        let image = of_kind(&items(source, &[]), "image").remove(0);
+        ["x", "y", "w", "h"].map(|key| image[key].as_f64().unwrap())
+    };
+    let [x, y, w, h] = place(&format!("#{picture}"));
+    assert_eq!([w, h], [30.0, 20.0]);
+    assert_eq!(place(&format!("#rotate(180deg, {picture})")), [x, y, w, h]);
+    let [.., w, h] = place(&format!("#rotate(90deg, {picture})"));
+    assert_eq!([w, h], [20.0, 30.0]);
+}
+
+#[test]
+fn numbers_json_lacks_are_not_mistaken_for_none() {
+    let items = items("#metadata((float.inf, 1.5, none))", &[]);
+    let metadata = items
+        .iter()
+        .find(|item| item["elem"] == "metadata")
+        .unwrap();
+    assert_eq!(
+        metadata["fields"]["value"],
+        serde_json::json!(["float.inf", 1.5, null])
+    );
+}
+
+#[test]
+fn a_byte_order_mark_is_left_out() {
+    let items = items("\u{feff}= Title", &[]);
+    assert!(items.iter().any(|item| item["elem"] == "heading"));
+}
+
+#[test]
 fn an_empty_document_has_one_page() {
     let output = json(&run("", &[]));
     assert_eq!(output["pages"].as_array().unwrap().len(), 1);
@@ -249,6 +309,61 @@ fn files_are_read_from_the_root() {
     // Without it the root is the directory of the document
     let output = typscope(&[input]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn variables_of_typst_stand_in_for_options() {
+    let root = directory("variables");
+    std::fs::create_dir(root.join("chapters")).unwrap();
+    std::fs::write(root.join("shared.typ"), "#datetime.today().year()").unwrap();
+    let input = root.join("chapters/main.typ");
+    std::fs::write(&input, "#include \"/shared.typ\"").unwrap();
+    let with = |args: &[&str], variables: &[(&str, &str)]| {
+        let mut command = typscope(&[&[input.to_str().unwrap()], args].concat());
+        command.env("TYPST_ROOT", &root);
+        command.envs(variables.iter().copied());
+        command.output().unwrap()
+    };
+    let year = |output: &Output| {
+        let items = json(output)["pages"][0]["items"].clone();
+        of_kind(items.as_array().unwrap(), "text")[0]["text"].clone()
+    };
+
+    let epoch = ("SOURCE_DATE_EPOCH", "0");
+    assert_eq!(year(&with(&[], &[epoch])), "1970");
+    // An option goes first
+    assert_eq!(
+        year(&with(&["--creation-timestamp", "86400000"], &[epoch])),
+        "1972"
+    );
+    // Nothing to set the text in
+    let output = with(&[], &[("TYPST_IGNORE_EMBEDDED_FONTS", "true")]);
+    let items = json(&output)["pages"][0]["items"].clone();
+    assert!(of_kind(items.as_array().unwrap(), "text").is_empty());
+
+    for wrong in [
+        ("SOURCE_DATE_EPOCH", "soon"),
+        ("TYPST_FEATURES", "unknown"),
+        ("TYPST_IGNORE_EMBEDDED_FONTS", "1"),
+        ("TYPST_ROOT", ""),
+    ] {
+        assert_eq!(with(&[], &[wrong]).status.code(), Some(2), "{wrong:?}");
+    }
+}
+
+#[test]
+fn a_reader_may_stop_early() {
+    let mut child = typscope(&["-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    child.stdin.take().unwrap().write_all(b"Text").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
 }
 
 #[test]
