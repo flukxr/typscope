@@ -82,25 +82,37 @@ jobs:
       id-token: write
     env:
       VERSION: ${{ needs.check.outputs.version }}
-      FIRST_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --release --locked --features vendor-openssl
       - name: Look for the version on crates.io
         id: published
+        env:
+          FIRST_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
             --user-agent "typscope release (github.com/flukxr/typscope)" \
             "https://crates.io/api/v1/crates/typscope/$VERSION")
           echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "first=${FIRST_TOKEN:+yes}" >> "$GITHUB_OUTPUT"
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
-        if: steps.published.outputs.status != '200' && env.FIRST_TOKEN == ''
+        if: steps.published.outputs.status != '200' && steps.published.outputs.first == ''
       - if: steps.published.outputs.status != '200'
         run: cargo publish --locked --no-verify
         env:
-          CARGO_REGISTRY_TOKEN: ${{ env.FIRST_TOKEN || steps.auth.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+      - name: Let crates.io trust this workflow from the next version on
+        if: steps.published.outputs.status != '200' && steps.published.outputs.first != ''
+        env:
+          FIRST_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          curl --fail-with-body --silent --show-error \
+            --user-agent "typscope release (github.com/flukxr/typscope)" \
+            --header "Authorization: $FIRST_TOKEN" \
+            --json '{"github_config":{"crate":"typscope","repository_owner":"flukxr","repository_name":"typscope","workflow_filename":"release.yml","environment":null}}' \
+            https://crates.io/api/v1/trusted_publishing/github_configs
 
   github:
     name: Create the GitHub release
